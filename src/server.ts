@@ -51,6 +51,13 @@ function sendMedia(req: IncomingMessage, res: ServerResponse, file: string) {
   if (range) {
     const start = range[1] ? Number(range[1]) : 0;
     const end = range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+    // A reversed, out-of-bounds or zero-length range used to reach createReadStream, whose
+    // "error" event had no listener: it took the whole process down, panel and MCP alike.
+    // RFC 7233 says answer 416 with the resource size instead.
+    if (!Number.isFinite(start) || !Number.isFinite(end) || size === 0 || start >= size || end < start) {
+      res.writeHead(416, { "content-range": `bytes */${size}`, "accept-ranges": "bytes", "content-length": 0 });
+      return void res.end();
+    }
     res.writeHead(206, { "content-type": type, "accept-ranges": "bytes", "content-range": `bytes ${start}-${end}/${size}`, "content-length": end - start + 1 });
     return createReadStream(file, { start, end }).pipe(res);
   }
@@ -76,7 +83,21 @@ export async function startServer(core: Core): Promise<ServerRole> {
       if (req.method === "GET" && url.pathname === "/api/health") return json(res, 200, { name: "flow-mcp" });
       if (url.pathname === "/favicon.ico") return void res.writeHead(204).end();
       if (req.method === "GET" && url.pathname === "/") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        // The panel used to be served to anyone who asked, with the API token written into it,
+        // so one unauthenticated request handed the token to any local process. Accept it from
+        // the query string once (the launch URL), then keep it in an HttpOnly cookie so reloads
+        // and the panel's own navigation keep working without putting it in the address bar.
+        const jar = (req.headers.cookie ?? "").split(/;\s*/);
+        const cookie = jar.find((c) => c.startsWith("flow_token="))?.slice("flow_token=".length);
+        if (url.searchParams.get("token") !== token && cookie !== token) {
+          res.writeHead(401, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+          return res.end("flow-mcp: the Studio panel needs its token. The full URL with the token is printed in the flow-mcp log at startup.\n");
+        }
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "set-cookie": `flow_token=${token}; HttpOnly; SameSite=Strict; Path=/`,
+        });
         return res.end(readFileSync(STUDIO_HTML, "utf8").replace("__FLOW_TOKEN__", token));
       }
 
@@ -101,6 +122,9 @@ export async function startServer(core: Core): Promise<ServerRole> {
       }
       json(res, 404, { error: "Not found." });
     } catch (err) {
+      // A handler that already started writing cannot be answered with JSON: the attempt
+      // throws ERR_HTTP_HEADERS_SENT and, before this guard, took the process with it.
+      if (res.headersSent) return void res.destroy();
       const message = err instanceof z.ZodError ? err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") : err instanceof Error ? err.message : String(err);
       json(res, 400, { error: message });
     }
@@ -113,6 +137,9 @@ export async function startServer(core: Core): Promise<ServerRole> {
   if (listening) {
     mkdirSync(HOME_DIR, { recursive: true });
     writeFileSync(TOKEN_FILE, token, { mode: 0o600 });
+    // The panel now needs the token to load, so print the one URL that has it. stderr, not
+    // stdout: stdout is the MCP transport.
+    console.error(`flow-mcp: Studio panel -> http://127.0.0.1:${PORT}/?token=${token}`);
     return "owner";
   }
   // The port is taken. Who has it matters enormously: becoming a second LOCAL core means two processes drive the same
