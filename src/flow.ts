@@ -331,6 +331,14 @@ async function pickRadio(page: Page, name: string | RegExp): Promise<void> {
   // The Escape that closes the model menu when no model change is needed can close the whole settings popover with
   // it (a brand-new project already on the newest Nano Banana: "Flow has no "x2" option"), so reopen it and look again.
   if (!(await radio.isVisible().catch(() => false))) await openSettings(page).catch(() => undefined);
+  // ASPECT RATIOS ARE A MENU NOW (2026-12-07). Flow replaced the ratio radios with a button named
+  // "Aspect ratio: 16:9" that opens a mat-menu of menuitemradio entries named "16:9 Widescreen",
+  // "9:16 Stories", "4:3 TV", "1:1 Profile"... so getByRole("radio", {name: "16:9"}) never matched and every
+  // image and video job died with "Flow has no 16:9 option for the current mode/model". Mapped live.
+  if (typeof name === "string" && /^\d+:\d+$/.test(name) && !(await radio.isVisible().catch(() => false))) {
+    await pickAspect(page, name);
+    return;
+  }
   if (!(await radio.isVisible().catch(() => false))) {
     throw new Error(`Flow has no "${name}" option for the current mode/model.`);
   }
@@ -338,6 +346,27 @@ async function pickRadio(page: Page, name: string | RegExp): Promise<void> {
     await radio.click();
     await pause(page, 500);
   }
+}
+
+// The ratio menu: "Aspect ratio: 16:9" opens items labelled "<ratio> <word>", e.g. "16:9 Widescreen".
+async function pickAspect(page: Page, ratio: string): Promise<void> {
+  const trigger = page.getByRole("button", { name: /^Aspect ratio:/ }).first();
+  if (!(await trigger.isVisible().catch(() => false))) {
+    await openSettings(page).catch(() => undefined);
+  }
+  if (!(await trigger.isVisible().catch(() => false))) {
+    throw new Error(`Flow has no "${ratio}" option for the current mode/model.`);
+  }
+  const label = (await trigger.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
+  if (label.startsWith(ratio)) return; // already set
+  await trigger.click();
+  await pause(page, 600);
+  const item = page.getByRole("menuitemradio", { name: new RegExp(`^${ratio}(\\s|$)`) }).first();
+  if (!(await item.isVisible().catch(() => false))) {
+    throw new Error(`Flow has no "${ratio}" option for the current mode/model.`);
+  }
+  await item.click();
+  await pause(page, 500);
 }
 
 // Image jobs use the newest Nano Banana unless another model is named (the user's call, 2026-10-13: "should always
